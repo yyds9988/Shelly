@@ -12,7 +12,7 @@ on:
       signing:
         description: >-
           APK signing key. "default" follows SHELLY_DEFAULT_SIGNING_MODE below.
-          "lagacy-debug" = APK Signature Scheme v3 key rotation (legacy debug key ->
+          "rotation" = APK Signature Scheme v3 key rotation (legacy debug key ->
           private release key, lineage in signing/); API 28+ installs update in
           place. "release" = private release key only (no lineage).
           "legacy-debug" = old public debug key only (pre-rotation builds).
@@ -44,7 +44,7 @@ env:
   # private key). Do NOT publish rotation-signed builds to a channel while
   # main is still legacy-debug: a rotated install refuses later debug-only
   # APKs.
-  SHELLY_DEFAULT_SIGNING_MODE: rotation
+  SHELLY_DEFAULT_SIGNING_MODE: legacy-debug
 
 jobs:
   signing_mode:
