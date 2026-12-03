@@ -1575,7 +1575,13 @@ patchCodex(libDir);
     //      (claudeMuslRunnerScript, derived from the same function), started by
     //      the native claude_exec launcher for council-executor.
     // v295: optional Tailcat wrapper and private transfer helper.
-    private const val BASHRC_VERSION = 295
+    // v296: fork patch — the codex() / ~/bin/codex login gate also passes
+    //      when ~/.codex/config.toml selects a custom API provider (see
+    //      the __codex_custom_ok checks), so Codex can run against a
+    //      user-supplied /v1/responses endpoint with an API key instead
+    //      of ChatGPT device-auth. Behaviour is unchanged when no custom
+    //      provider is configured.
+    private const val BASHRC_VERSION = 296
 
     // v250: see BASHRC_VERSION 250 — bash-only sourcing of ~/.bashrc.
     internal const val SHELLY_PROFILE =
@@ -1708,6 +1714,20 @@ patchCodex(libDir);
             }
         } catch (e: Exception) {
             android.util.Log.e("HomeInitializer", "shelly-codex-auth.js extract failed: ${e.message}")
+        }
+
+        // Fork patch: on-disk half of Settings → Codex Custom API. Merges
+        // the user-configured provider into ~/.codex/config.toml and the
+        // API key into ~/.codex/auth.json (apikey shape, see the script's
+        // header). Invoked via node like the helpers above; its payload
+        // travels in a 0600 file it deletes after reading, never in argv.
+        val codexProviderScript = File(home, ".shelly-codex-provider.js")
+        try {
+            context.assets.open("shelly-codex-provider.js").use { input ->
+                input.copyToAtomically(codexProviderScript)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("HomeInitializer", "shelly-codex-provider.js extract failed: ${e.message}")
         }
 
         // v270: keep the Shelly-managed block of ~/.codex/AGENTS.md (Codex's
@@ -3292,7 +3312,17 @@ patchCodex(libDir);
             sb.appendLine("if [ -s \"\$__codex_auth\" ]; then")
             sb.appendLine("  __shelly_linker64 \"\$SHELLY_LIB_DIR/node\" -e 'const fs=require(\"fs\");try{const a=JSON.parse(fs.readFileSync(process.argv[1],\"utf8\"));process.exit(a&&a.auth_mode===\"chatgpt\"&&a.tokens&&a.tokens.refresh_token?0:1)}catch(_){process.exit(1)}' \"\$__codex_auth\" >/dev/null 2>&1 && __codex_auth_ok=1")
             sb.appendLine("fi")
-            sb.appendLine("if [ \"\$#\" -eq 0 ] && [ \"\$__codex_auth_ok\" != \"1\" ]; then")
+            // Fork patch (bashrc v296): a custom API provider in config.toml
+            // (root-zone model_provider naming a non-reserved
+            // [model_providers.<id>] table with a base_url) is an equally
+            // valid credential — Codex reads the API key from auth.json
+            // itself. Keep in sync with the codex() check in the bashrc.
+            sb.appendLine("__codex_config=\"\$__codex_home/config.toml\"")
+            sb.appendLine("__codex_custom_ok=0")
+            sb.appendLine("if [ -s \"\$__codex_config\" ]; then")
+            sb.appendLine("  __shelly_linker64 \"\$SHELLY_LIB_DIR/node\" -e 'const fs=require(\"fs\");let t;try{t=fs.readFileSync(process.argv[1],\"utf8\")}catch(_){process.exit(1)}const L=t.split(/\\r?\\n/);let v=null;for(const l of L){if(/^\s*\[/.test(l))break;const m=l.match(/^\s*model_provider\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]/);if(m)v=m[1]}if(!v||v===\"openai\"||v===\"ollama\"||v===\"lmstudio\")process.exit(1);let inT=false,ok=false;for(const l of L){const h=l.match(/^\s*\[\s*([^\]]+?)\s*\]/);if(h){inT=h[1]===\"model_providers.\"+v;continue}if(inT&&/^\s*base_url\s*=\s*[\"\x27][^\"\x27]+[\"\x27]/.test(l))ok=true}process.exit(ok?0:1)' \"\$__codex_config\" >/dev/null 2>&1 && __codex_custom_ok=1")
+            sb.appendLine("fi")
+            sb.appendLine("if [ \"\$#\" -eq 0 ] && [ \"\$__codex_auth_ok\" != \"1\" ] && [ \"\$__codex_custom_ok\" != \"1\" ]; then")
             sb.appendLine("  echo '[shelly] Codex sign-in required; opening Shelly device-code login.'")
             sb.appendLine("  __shelly_linker64 \"\$SHELLY_LIB_DIR/node\" \"\$HOME/.shelly-codex-auth.js\" --open || exit \$?")
             sb.appendLine("  __codex_auth_ok=0")
@@ -4142,7 +4172,14 @@ patchCodex(libDir);
             sb.appendLine("  if [ -s \"\$__codex_auth\" ]; then")
             sb.appendLine("    _run $libDir/node -e 'const fs=require(\"fs\");try{const a=JSON.parse(fs.readFileSync(process.argv[1],\"utf8\"));process.exit(a&&a.auth_mode===\"chatgpt\"&&a.tokens&&a.tokens.refresh_token?0:1)}catch(_){process.exit(1)}' \"\$__codex_auth\" >/dev/null 2>&1 && __codex_auth_ok=1")
             sb.appendLine("  fi")
-            sb.appendLine("  if [ \"\$#\" -eq 0 ] && [ \"\$__codex_auth_ok\" != \"1\" ]; then")
+            // Fork patch (bashrc v296): same custom-provider pass as the
+            // ~/bin/codex shim — keep the two checks in sync.
+            sb.appendLine("  local __codex_config=\"\$__codex_home/config.toml\"")
+            sb.appendLine("  local __codex_custom_ok=0")
+            sb.appendLine("  if [ -s \"\$__codex_config\" ]; then")
+            sb.appendLine("    _run $libDir/node -e 'const fs=require(\"fs\");let t;try{t=fs.readFileSync(process.argv[1],\"utf8\")}catch(_){process.exit(1)}const L=t.split(/\\r?\\n/);let v=null;for(const l of L){if(/^\s*\[/.test(l))break;const m=l.match(/^\s*model_provider\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]/);if(m)v=m[1]}if(!v||v===\"openai\"||v===\"ollama\"||v===\"lmstudio\")process.exit(1);let inT=false,ok=false;for(const l of L){const h=l.match(/^\s*\[\s*([^\]]+?)\s*\]/);if(h){inT=h[1]===\"model_providers.\"+v;continue}if(inT&&/^\s*base_url\s*=\s*[\"\x27][^\"\x27]+[\"\x27]/.test(l))ok=true}process.exit(ok?0:1)' \"\$__codex_config\" >/dev/null 2>&1 && __codex_custom_ok=1")
+            sb.appendLine("  fi")
+            sb.appendLine("  if [ \"\$#\" -eq 0 ] && [ \"\$__codex_auth_ok\" != \"1\" ] && [ \"\$__codex_custom_ok\" != \"1\" ]; then")
             sb.appendLine("    echo '[shelly] Codex sign-in required; opening Shelly device-code login.'")
             sb.appendLine("    codex-login --open || return \$?")
             sb.appendLine("    __codex_auth_ok=0")

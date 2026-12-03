@@ -229,6 +229,7 @@ export function SettingsDropdown({ visible, onClose, onOpenBuilds }: Props) {
             <DmPairingSection />
             <UpdatesSection onOpenBuilds={handleOpenBuilds} />
             <BackupRestoreSection onClose={onClose} />
+            <CodexCustomApiSection />
             <CodexLoginSection onClose={onClose} />
             <RecoverySection />
             <DeveloperSettingsRow onPress={handleOpenDev} />
@@ -2982,6 +2983,244 @@ const McpAlwaysAllowSection = React.memo(function McpAlwaysAllowSection({ visibl
           </Pressable>
         </View>
       )}
+    </Section>
+  );
+});
+
+// ─── Codex Custom API (fork patch) ─────────────────────────────────────────
+// Settings surface for the fork's custom-provider Codex support: the user
+// supplies their own /v1/responses endpoint + API key + model, and saving
+// merges them into ~/.codex/config.toml + ~/.codex/auth.json via the
+// bundled shelly-codex-provider.js (extracted to $HOME by
+// HomeInitializer). With that config in place, the terminal `codex`
+// wrapper's login gate passes without a ChatGPT sign-in (see the
+// __codex_custom_ok checks HomeInitializer generates). The payload JSON
+// travels in a 0600 file the script deletes after reading — the API key
+// never appears in argv. execCommand()'s shell does not source ~/.bashrc,
+// so node is resolved and run through linker64 exactly like DOCTOR_CMD.
+
+const CODEX_CUSTOM_API_AUTH_PROBE_CMD =
+  'if [ -s "${CODEX_HOME:-$HOME/.codex}/auth.json" ] && grep -q refresh_token "${CODEX_HOME:-$HOME/.codex}/auth.json" && grep -q chatgpt "${CODEX_HOME:-$HOME/.codex}/auth.json"; then echo chatgpt; else echo other; fi';
+
+function buildCodexProviderCommand(payload: Record<string, unknown>): string {
+  // Same base64 idiom as writeFileNative: safe for any payload bytes.
+  const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+  return [
+    'set -e',
+    'umask 077',
+    `printf '%s' '${b64}' | base64 -d > "$HOME/.shelly-codex-provider-input.json"`,
+    'NODE_BIN="$(command -v node 2>/dev/null || true)"',
+    'if [ -z "$NODE_BIN" ]; then',
+    '  echo \'{"ok":false,"error":"node binary not found on PATH"}\'',
+    '  exit 0',
+    'fi',
+    'NODE_DIR="${NODE_BIN%/*}"',
+    'if [ -x /system/bin/linker64 ]; then',
+    '  SHELLY_LIB_DIR="$NODE_DIR" LD_LIBRARY_PATH="$NODE_DIR" /system/bin/linker64 "$NODE_BIN" "$HOME/.shelly-codex-provider.js"',
+    'else',
+    '  SHELLY_LIB_DIR="$NODE_DIR" "$NODE_BIN" "$HOME/.shelly-codex-provider.js"',
+    'fi',
+  ].join('\n');
+}
+
+async function runCodexProviderScript(payload: Record<string, unknown>): Promise<void> {
+  const result = await execCommand(buildCodexProviderCommand(payload), 30_000);
+  const lines = (result.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  let parsed: { ok?: boolean; error?: string } | null = null;
+  try {
+    parsed = JSON.parse(lines[lines.length - 1] ?? '');
+  } catch {
+    parsed = null;
+  }
+  if (!parsed?.ok) {
+    throw new Error(parsed?.error || (result.stderr || '').trim() || `exit ${result.exitCode}`);
+  }
+}
+
+const CodexCustomApiSection = React.memo(function CodexCustomApiSection() {
+  const { t } = useTranslation();
+  const storedBaseUrl = useSettingsStore((s) => s.settings.codexCustomBaseUrl ?? '');
+  const storedModel = useSettingsStore((s) => s.settings.codexCustomModel ?? '');
+  const storedApiKey = useSettingsStore((s) => s.settings.codexCustomApiKey ?? '');
+  const updateSettings = useSettingsStore((s) => s.updateSettings);
+
+  const [baseUrl, setBaseUrl] = useState(storedBaseUrl);
+  const [model, setModel] = useState(storedModel);
+  const [apiKey, setApiKey] = useState(storedApiKey);
+  const [reveal, setReveal] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const configured = storedBaseUrl.trim().length > 0 && storedApiKey.trim().length > 0;
+
+  const applySave = useCallback(async () => {
+    setBusy(true);
+    try {
+      const payload = { baseUrl: baseUrl.trim(), model: model.trim(), apiKey: apiKey.trim() };
+      updateSettings({
+        codexCustomBaseUrl: payload.baseUrl,
+        codexCustomModel: payload.model,
+        codexCustomApiKey: payload.apiKey,
+      });
+      await runCodexProviderScript(payload);
+      ToastAndroid.show(t('codex_custom_api.saved'), ToastAndroid.SHORT);
+      logInfo('SettingsDropdown', 'codex custom api saved');
+    } catch (e: any) {
+      logError('SettingsDropdown', 'codex custom api save failed', e);
+      Alert.alert(
+        t('codex_custom_api.save_failed_title'),
+        t('codex_custom_api.save_failed_body', { error: String(e?.message || e) }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }, [apiKey, baseUrl, model, t, updateSettings]);
+
+  const handleSave = useCallback(async () => {
+    if (!/^https?:\/\//.test(baseUrl.trim()) || !model.trim() || !apiKey.trim()) {
+      Alert.alert(t('codex_custom_api.invalid_title'), t('codex_custom_api.invalid_body'));
+      return;
+    }
+    // Best-effort conflict check: if a ChatGPT sign-in is currently the
+    // active credential, warn before switching Codex to the custom API
+    // (the tokens stay on disk; only auth_mode flips).
+    let chatgptActive = false;
+    try {
+      const r = await execCommand(CODEX_CUSTOM_API_AUTH_PROBE_CMD, 10_000);
+      chatgptActive = (r.stdout || '').trim() === 'chatgpt';
+    } catch {
+      chatgptActive = false;
+    }
+    if (chatgptActive) {
+      Alert.alert(t('codex_custom_api.conflict_title'), t('codex_custom_api.conflict_body'), [
+        { text: t('common.cancel'), style: 'cancel' },
+        { text: t('common.save'), onPress: () => void applySave() },
+      ]);
+      return;
+    }
+    void applySave();
+  }, [apiKey, applySave, baseUrl, model, t]);
+
+  const handleClear = useCallback(() => {
+    Alert.alert(t('codex_custom_api.clear_title'), t('codex_custom_api.clear_body'), [
+      { text: t('common.cancel'), style: 'cancel' },
+      {
+        text: t('common.clear'),
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            setBusy(true);
+            try {
+              updateSettings({ codexCustomBaseUrl: '', codexCustomModel: '', codexCustomApiKey: '' });
+              setBaseUrl('');
+              setModel('');
+              setApiKey('');
+              await runCodexProviderScript({ clear: true });
+              ToastAndroid.show(t('codex_custom_api.cleared'), ToastAndroid.SHORT);
+              logInfo('SettingsDropdown', 'codex custom api cleared');
+            } catch (e: any) {
+              logError('SettingsDropdown', 'codex custom api clear failed', e);
+              Alert.alert(
+                t('codex_custom_api.save_failed_title'),
+                t('codex_custom_api.save_failed_body', { error: String(e?.message || e) }),
+              );
+            } finally {
+              setBusy(false);
+            }
+          })();
+        },
+      },
+    ]);
+  }, [t, updateSettings]);
+
+  const inputStyle = [styles.apiKeyInput, { backgroundColor: C.bgDeep, borderColor: C.border, color: C.text1 }];
+
+  return (
+    <Section title={t('codex_custom_api.title')}>
+      <Text style={[styles.apiKeyHint, { color: C.text3 }]}>{t('codex_custom_api.description')}</Text>
+
+      <View style={[styles.apiKeyRow, { borderTopColor: C.border }]}>
+        <View style={styles.apiKeyRowHead}>
+          <Text style={[styles.apiKeyLabel, { color: C.text1 }]}>{t('codex_custom_api.base_url')}</Text>
+          {configured ? (
+            <View style={styles.statusOn}>
+              <MaterialIcons name="check" size={10} color={C.accent} />
+              <Text style={[styles.statusOnText, { color: C.accent }]}>{maskKey(storedApiKey)}</Text>
+            </View>
+          ) : (
+            <Text style={[styles.statusOff, { color: C.text3 }]}>{t('common.not_set')}</Text>
+          )}
+        </View>
+        <TextInput
+          value={baseUrl}
+          onChangeText={setBaseUrl}
+          style={inputStyle}
+          placeholder={t('codex_custom_api.base_url_placeholder')}
+          placeholderTextColor={C.text3}
+          autoCapitalize="none"
+          autoCorrect={false}
+          spellCheck={false}
+        />
+      </View>
+
+      <View style={[styles.apiKeyRow, { borderTopColor: C.border }]}>
+        <View style={styles.apiKeyRowHead}>
+          <Text style={[styles.apiKeyLabel, { color: C.text1 }]}>{t('codex_custom_api.model')}</Text>
+        </View>
+        <TextInput
+          value={model}
+          onChangeText={setModel}
+          style={inputStyle}
+          placeholder={t('codex_custom_api.model_placeholder')}
+          placeholderTextColor={C.text3}
+          autoCapitalize="none"
+          autoCorrect={false}
+          spellCheck={false}
+        />
+        <Text style={[styles.apiKeyHint, { color: C.text3 }]}>{t('codex_custom_api.model_hint')}</Text>
+      </View>
+
+      <View style={[styles.apiKeyRow, { borderTopColor: C.border }]}>
+        <View style={styles.apiKeyRowHead}>
+          <Text style={[styles.apiKeyLabel, { color: C.text1 }]}>{t('codex_custom_api.api_key')}</Text>
+          <Pressable onPress={() => setReveal((v) => !v)} hitSlop={6} style={styles.eyeBtn}>
+            <MaterialIcons name={reveal ? 'visibility-off' : 'visibility'} size={12} color={C.text2} />
+          </Pressable>
+        </View>
+        <TextInput
+          value={apiKey}
+          onChangeText={setApiKey}
+          style={inputStyle}
+          placeholder={t('api_keys.paste_placeholder', { name: 'Codex' })}
+          placeholderTextColor={C.text3}
+          autoCapitalize="none"
+          autoCorrect={false}
+          spellCheck={false}
+          secureTextEntry={!reveal}
+          selectTextOnFocus
+        />
+      </View>
+
+      <View style={styles.apiKeyActions}>
+        <View style={{ flex: 1 }} />
+        {configured && (
+          <Pressable
+            onPress={handleClear}
+            disabled={busy}
+            style={[styles.apiKeyBtn, { borderColor: C.border }]}
+            hitSlop={6}
+          >
+            <Text style={[styles.apiKeyBtnText, { color: C.text2 }]}>{t('common.clear')}</Text>
+          </Pressable>
+        )}
+        <Pressable
+          onPress={() => void handleSave()}
+          disabled={busy}
+          style={[styles.apiKeyBtn, { backgroundColor: C.accent, borderColor: C.accent }]}
+          hitSlop={6}
+        >
+          <Text style={[styles.apiKeyBtnText, { color: C.bgDeep }]}>{t('common.save')}</Text>
+        </Pressable>
+      </View>
     </Section>
   );
 });

@@ -410,6 +410,14 @@ export type AppSettings = {
   openrouterApiKey?: string;
   /** OpenRouter model (default: openrouter/auto) */
   openrouterModel?: string;
+  // ─── Codex Custom API (fork patch) ──────────────────────────────────────
+  /** Base URL of the user's own /v1/responses endpoint for the Codex CLI. */
+  codexCustomBaseUrl?: string;
+  /** Model name sent to the custom Codex endpoint. */
+  codexCustomModel?: string;
+  /** API key for the custom Codex endpoint (SecureStore via API_KEY_NAMES);
+   *  merged into ~/.codex/auth.json by shelly-codex-provider.js. */
+  codexCustomApiKey?: string;
   // ─── Companion brain routing (Fable5 quality-floor Design C, 2026-08-28) ────
   /** Where the companion thread's (agent === 'local') response GENERATION
    *  runs. 'auto' (default) = lib/companion-brain.ts's resolveCompanionBrain

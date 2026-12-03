@@ -21,6 +21,10 @@ export const API_KEY_NAMES = [
   // Claude glibc S4: API-key auth for Claude Code agent workers.
   'anthropicApiKey',
   'codexAuthToken',
+  // Fork patch: API key for the user's custom Codex endpoint (Settings →
+  // Codex Custom API); merged into ~/.codex/auth.json by
+  // shelly-codex-provider.js.
+  'codexCustomApiKey',
   // Phase 3 inbound gateway: the Telegram bot token is a secret → SecureStore.
   'telegramBotToken',
 ] as const;
